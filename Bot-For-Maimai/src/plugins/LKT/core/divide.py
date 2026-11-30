@@ -1,4 +1,4 @@
-from ..libraries import constantdata
+from ..libraries import constantdata, userdata
 from nonebot.log import logger
 import random
 
@@ -48,8 +48,17 @@ class role: #角色分配
         
         return self.assigned_roles    
 
-class general: #武将选择
-    pass
+class general(userdata.Player):
+    def __init__(self, user_id: str, group_id: str, token: str, role: str):
+        super().__init__(user_id, role)
+        self.group_id = group_id
+        self.token = token
+
+    def match_user_general(self, general: str):
+        if general not in constantdata.generals:
+            return "INVALID_GENERAL"
+        self.select(general)
+
 
 class paper: #牌堆管理（发牌）
     pass

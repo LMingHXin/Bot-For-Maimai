@@ -1,12 +1,16 @@
-from nonebot import get_plugin_config, on_command, on_message
+import asyncio
+from collections import defaultdict
+
+from nonebot import get_plugin_config, on_command, on_fullmatch, on_message
 from nonebot.plugin import PluginMetadata
 from nonebot.typing import T_State
-from nonebot.adapters.onebot.v11 import Message, Event, Bot
+from nonebot.adapters.onebot.v11 import Message, Event, Bot, GroupMessageEvent
 from nonebot_plugin_alconna.uniseg import message_recall
 from nonebot.rule import to_me
 from nonebot.params import CommandArg
 
-from .core import stream, round
+from .core import stream
+from .core.round import Roundloop
 from .config import Config
 
 __plugin_meta__ = PluginMetadata(
@@ -24,6 +28,32 @@ join = on_command("join_ktt", priority=5, block=False, aliases={"加入三国杀
 quit = on_command("quit_ktt", priority=5, block=False, aliases={"退出三国杀", "退出ktt"}, rule=to_me())  #退出三国杀
 choose_general = on_command("choose_general", priority=5, block=False, aliases={"选择武将"}, rule=to_me())  #选择武将
 seek_room = on_command("seek_ktt", priority=5, block=False, aliases={"查找三国杀房间", "查找ktt房间"}, rule=to_me())  #查找三国杀房间
+query = on_fullmatch("查询", priority=5, block=False, rule=to_me())
+round_messages = on_message(priority=20, block=False)
+games = {}
+rounds = {}
+locks = defaultdict(asyncio.Lock)
+
+
+async def broadcast(bot, gid, engine):
+    while engine.messages:
+        uid, text = engine.messages[0]
+        if uid is None:
+            await bot.send_group_msg(group_id=int(gid), message=text)
+        else:
+            await bot.send_private_msg(user_id=int(uid), message=text)
+        engine.messages.pop(0)
+
+
+def close_game(gid):
+    game = games[gid]
+    room = game.room_api.room
+    room.download_room_data()
+    room.room_data.pop(game.room_token, None)
+    room.update_room_data()
+    rounds.pop(gid, None)
+    games.pop(gid, None)
+
 
 @seek_room.handle()
 async def handle_seek(bot: Bot, event: Event, state: T_State, args: Message = CommandArg()):
@@ -86,24 +116,65 @@ async def handle_quit(bot: Bot, event: Event, state: T_State, args: Message = Co
         await quit.send(group_id=int(gid), message=f"房间{room_token}已无玩家，房间已解散~")
         
 @start.handle()
-async def handle_start(bot: Bot, event: Event, state: T_State, args: Message = CommandArg()):
-    uid = event.get_user_id()
-    gid = event.group_id # type: ignore
-    room_token = args.extract_plain_text().strip()
-    if not room_token:
-        await start.finish("请提供正确的房间TOKEN以开始游戏~")
-    main_step = stream.Main_step(str(uid), str(gid))
-    main_step.room_token = room_token
-    confirmed = main_step.confirm()
-    if not confirmed:
-        await start.finish('''无法开始游戏~可能是以下四个原因之一\n
-                           1. 玩家不足，至少需要3名玩家才能开始游戏\n
-                           2. 玩家过多，建议控制在10人以内\n
-                           3. 只有房主可以确认开始游戏\n
-                           4.群内有已经开始的三国杀游戏''', at_sender=True)
-    assigned_roles = main_step.divide()
-    for user_id, role in assigned_roles.items():
-        await bot.send_private_msg(user_id=int(user_id), message=f"游戏开始啦！\n您的身份是：{role}，请牢记您的身份哦~")
-        if role == "主公":
-            await start.send(group_id=int(gid), message=f"游戏开始啦！\n玩家{user_id}是本局的主公!!")
-    await start.finish("角色分配完毕，已经私信通知\n游戏正式开始！请各位玩家开始选择武将")
+async def handle_start(bot: Bot, event: GroupMessageEvent, args: Message = CommandArg()):
+    gid, uid = str(event.group_id), event.get_user_id()
+    async with locks[gid]:
+        if gid in games:
+            await start.finish("群内已有进行中的对局。")
+        game = stream.Main_step(uid, gid)
+        game.room_token = args.extract_plain_text().strip()
+        if not game.confirm():
+            await start.finish("请房主提供本群等待中的房间 TOKEN，至少需要两名玩家。")
+        roles = game.divide()
+        games[gid] = game
+        for player_id, identity in roles.items():
+            await bot.send_private_msg(user_id=int(player_id), message=f"你的身份是{identity}。")
+        lord = next(i for i, identity in roles.items() if identity == "主公")
+        await start.finish(f"主公是 {lord}。请各位 @机器人 选择武将 武将名。")
+
+
+@choose_general.handle()
+async def handle_choose_general(bot: Bot, event: GroupMessageEvent, args: Message = CommandArg()):
+    gid, uid = str(event.group_id), event.get_user_id()
+    async with locks[gid]:
+        game = games.get(gid)
+        if not game or uid not in game.players or game.room_step != 2:
+            return
+        if game.select(uid, args.extract_plain_text().strip()) != "SUCCESS":
+            await choose_general.finish("请选择武将表中尚未被选用的武将。")
+        if game.start_game() != "SUCCESS":
+            await choose_general.finish("已选将，等待其他玩家。")
+        rounds[gid] = Roundloop(game)
+        await broadcast(bot, gid, rounds[gid])
+
+
+@query.handle()
+async def handle_query(event: GroupMessageEvent):
+    engine = rounds.get(str(event.group_id))
+    if engine:
+        await query.finish(engine.status())
+
+
+@round_messages.handle()
+async def handle_round(bot: Bot, event: GroupMessageEvent):
+    gid, uid = str(event.group_id), event.get_user_id()
+    engine = rounds.get(gid)
+    if not engine:
+        return
+    parts = []
+    for segment in event.message:
+        if segment.type == "text":
+            parts.append(segment.data["text"])
+        elif segment.type == "at":
+            parts.append(" " + str(segment.data["qq"]) + " ")
+        else:
+            return
+    async with locks[gid]:
+        if rounds.get(gid) is not engine:
+            return
+        player = engine.players.get(uid)
+        if player and player.IS_CARDING:
+            engine.handle(uid, "".join(parts).strip())
+        await broadcast(bot, gid, engine)
+        if engine.game.room_step == 4:
+            close_game(gid)
