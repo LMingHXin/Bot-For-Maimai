@@ -1,125 +1,131 @@
-from nonebot import get_plugin_config
+import re
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from typing import Dict, List, Optional, Set, Tuple
 
-from .config import Config
+LOCAL_TIMEZONE = timezone(timedelta(hours=8))
+DURATION = re.compile(r"([0-9]+)(d|h|min|s)", re.IGNORECASE)
+START_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}(?::[0-9]{2})?")
+NUMBERS = re.compile(r"[0-9]+")
 
-config = get_plugin_config(Config)
 
-class maindate():
+def now() -> datetime:
+    return datetime.now(LOCAL_TIMEZONE)
+
+
+@dataclass
+class DateDraft:
+    topic: str
+    duration: timedelta = timedelta()
+    start_at: Optional[datetime] = None
+    notation: str = ""
+    capacity: Optional[int] = None
+
+
+def parse_draft(text: str) -> DateDraft:
+    topic, *parameters = (part.strip() for part in re.split(r"--", text))
+    if not topic:
+        raise ValueError("请输入活动主题")
+    draft = DateDraft(topic)
+    previous = 0
+    for value in filter(None, parameters):
+        duration = DURATION.fullmatch(value)
+        if duration:
+            position = 1
+            unit = {"d": 86400, "h": 3600, "min": 60, "s": 1}[duration[2].lower()]
+            seconds = int(duration[1]) * unit
+            if not 0 < seconds <= 365 * 86400:
+                raise ValueError("活动时长须大于 0 且不超过 365 天")
+            draft.duration = timedelta(seconds=seconds)
+        elif START_TIME.fullmatch(value):
+            position = 2
+            try:
+                draft.start_at = datetime.fromisoformat(value).replace(tzinfo=LOCAL_TIMEZONE)
+            except ValueError:
+                raise ValueError("开始时间无效，请使用 YYYY-MM-DDTHH:MM") from None
+        elif NUMBERS.fullmatch(value):
+            position = 4
+            draft.capacity = int(value)
+            if draft.capacity < 1:
+                raise ValueError("人数上限须至少为 1")
+        else:
+            position = 3
+            draft.notation = value
+
+        if position <= previous:
+            raise ValueError("参数顺序为 --时长 --开始时间 --备注 --人数上限，每项最多填写一次")
+        previous = position
+    return draft
+
+
+@dataclass
+class Date:
+    id: int
+    group_id: int
+    topic: str
+    created_at: datetime
+    start_at: Optional[datetime]
+    end_at: datetime
+    expires_at: datetime
+    notation: str
+    capacity: Optional[int]
+    invitees: Tuple[int, ...]
+    participants: Set[int] = field(default_factory=set)
+
+
+class DateStore:
     def __init__(self):
-        self.date_list = []  # 约会列表
-        self.date_id = 0  # 约会ID
-        self.user_dates = {}  # 用户的约会 {user_id: [date_id, ...]}
-        self.group_dates = {}  # 群的约会 {group_id: [date_id, ...]}
-        
-    
-    def create_date(self, user_id, group_id, content) -> list:  # 创建约会
-        datelist :list = [False]
-        for date in self.date_list: # type: ignore
-            print(str(date["主题"]) + "：" + str(content) + "\n" + str(date["群聊"]) + "：" + str(group_id))
-            if date["主题"] == content and date["群聊"] == group_id:
-                print(str(date["主题"]) + "：" + str(content) + "\n" + str(date["群聊"]) + "：" + str(group_id))
-                datelist[0] = True
-                datelist.append(date["id"])
-        if datelist[0]:
-            return datelist  # 返回已有的约会ID列表
-        self.date_id += 1
-        date = {
-            "id": self.date_id,
-            "参与人员": [],
-            "群聊": group_id,
-            "主题": content,
-        }
-        date["参与人员"].append(user_id)
-        self.date_list.append(date) # type: ignore
-        if user_id not in self.user_dates:
-            self.user_dates[user_id] = []
-        self.user_dates[user_id].append(self.date_id)
-        if group_id not in self.group_dates:
-            self.group_dates[group_id] = []
-        self.group_dates[group_id].append(self.date_id)
-        return datelist # 返回约会ID列表
-    
-    
-    def create_repeat_date(self, user_id, group_id, content) -> str:  # 创建约会
-        self.date_id += 1
-        date = {
-            "id": self.date_id,
-            "参与人员": [],
-            "群聊": group_id,
-            "主题": content,
-        }
-        date["参与人员"].append(user_id)
-        self.date_list.append(date) # type: ignore
-        if user_id not in self.user_dates:
-            self.user_dates[user_id] = []
-        self.user_dates[user_id].append(self.date_id)
-        if group_id not in self.group_dates:
-            self.group_dates[group_id] = []
-        self.group_dates[group_id].append(self.date_id)
-        return "success"  # 返回success标识符
-    
-    
-    
-    def join_date(self, user_id, date_id, group_id) -> bool:  # 参加约会
-        for date in self.date_list: # type: ignore
-            if date["id"] == date_id and date["群聊"] == group_id:
-                if "参与人员" not in date:
-                    date["参与人员"] = []
-                if user_id not in date["参与人员"]:
-                    date["参与人员"].append(user_id)
-                    if user_id not in self.user_dates:
-                        self.user_dates[user_id] = []
-                    self.user_dates[user_id].append(date_id)
-                    return True
-                else:
-                    return False
-        return False  
-    
-    
-    def quit_date(self, user_id, date_id, group_id) -> bool:  # 退出约会
-        for date in self.date_list: # type: ignore
-            if date["id"] == date_id and date["群聊"] == group_id:
-                if "参与人员" in date and user_id in date["参与人员"]:
-                    date["参与人员"].remove(user_id)
-                    if user_id in self.user_dates and date_id in self.user_dates[user_id] and group_id == date["群聊"]:
-                        self.user_dates[user_id].remove(date_id)
-                    return True
-                else:
-                    return False
-        return False
-    
-    
-    def get_date_list(self, group_id) -> list:  # 获取群的约会列表
-        if group_id in self.group_dates:
-            return [date for date in self.date_list if date["id"] in self.group_dates[group_id] and date["群聊"] == group_id] # type: ignore # 返回该群的约会列表
-        return [] # 返回空值
-    
-    
-    def get_user_dates(self, user_id) -> list:  # 获取用户的约会列表
-        if user_id in self.user_dates:
-            return [date for date in self.date_list if date["id"] in self.user_dates[user_id] and date["用户"] == user_id] # type: ignore # 返回该用户的约会列表
-        return [] # 返回空值
-    
-    
-    def get_date(self, date_id) -> dict:  # 获取约会详情
-        for date in self.date_list: # type: ignore
-            if date["id"] == date_id:
-                return date
-        return None  # type: ignore # 返回None表示未找到
-    
-    
-    def delete_date(self, date_id) -> bool:  # 删除约会
-        sign :bool = False
-        for date in self.date_list: # type: ignore
-            if date["id"] == date_id:
-                self.date_list.remove(date) # type: ignore
-                sign = True
-                break
-        for date in self.date_list: # type: ignore
-            if date["id"] > date_id:
-                date["id"] -= 1 
-        self.date_id -= 1 # type: ignore
-        return sign  # 返回False表示未找到
-    
-    
-maindate = maindate() # type: ignore
+        self._next_id = 1
+        self._dates: Dict[int, Date] = {}
+
+    def create(self, group_id: int, user_id: int, draft: DateDraft, invitees: Tuple[int, ...]) -> Date:
+        created_at = now()
+        if draft.start_at is not None and draft.start_at <= created_at:
+            raise ValueError("开始时间须晚于现在")
+        try:
+            end_at = (draft.start_at or created_at) + draft.duration
+            expires_at = end_at + timedelta(days=1)
+        except OverflowError:
+            raise ValueError("活动的结束或过期时间超出有效范围") from None
+        activity = Date(
+            id=self._next_id,
+            group_id=group_id,
+            topic=draft.topic,
+            created_at=created_at,
+            start_at=draft.start_at,
+            end_at=end_at,
+            expires_at=expires_at,
+            notation=draft.notation,
+            capacity=draft.capacity,
+            invitees=invitees,
+            participants={user_id},
+        )
+        self._dates[activity.id] = activity
+        self._next_id += 1
+        return activity
+
+    def get(self, date_id: int) -> Optional[Date]:
+        activity = self._dates.get(date_id)
+        if activity is not None and activity.expires_at > now():
+            return activity
+        return None
+
+    def for_group(self, group_id: int) -> List[Date]:
+        current = now()
+        return [
+            activity for activity in self._dates.values()
+            if activity.group_id == group_id and activity.expires_at > current
+        ]
+
+    def for_user(self, user_id: int) -> List[Date]:
+        current = now()
+        return [
+            activity for activity in self._dates.values()
+            if user_id in activity.participants and activity.expires_at > current
+        ]
+
+    def delete(self, date_id: int) -> bool:
+        return self._dates.pop(date_id, None) is not None
+
+
+dates = DateStore()
