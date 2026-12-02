@@ -1,6 +1,5 @@
-from nonebot import get_plugin_config, on_command
-from nonebot.typing import T_State
-from nonebot.adapters.onebot.v11 import Message, Event, Bot
+from nonebot import get_plugin_config, logger, on_command
+from nonebot.adapters.onebot.v11 import Event
 from nonebot.plugin import PluginMetadata
 
 from .config import Config
@@ -28,15 +27,17 @@ class GitRepo():
         origin.pull()
 
 @update.handle()
-async def _(bot: Bot, event: Event, state: T_State):
-    msg = str(event.get_message()).strip()
-    print(msg)
-    if msg == "更新":
-        usrid = event.get_user_id()
-        if int(usrid) not in config.master_qq: # type: ignore
-            await update.finish(Message("非管理员权限，无法更新")) 
+async def handle_update(event: Event):
+    user_id = event.get_user_id()
+    if int(user_id) not in config.master_qq:
+        await update.finish("非管理员权限，无法更新")
+
+    try:
         repo = GitRepo(path="/home/sa/Bot-For-Maimai")
         repo.pull()
-        await update.finish("检测到管理员权限，更新成功，Bot将会有1min时间重启")
-    else:
-        await update.finish(None)
+    except (git.GitError, OSError) as error:
+        logger.error(f"代码更新失败，触发用户 QQ {user_id}，异常类型 {type(error).__name__}")
+        await update.finish("更新失败，请查看后台日志。")
+
+    logger.info(f"代码更新成功，触发用户 QQ {user_id}")
+    await update.finish("更新成功。")

@@ -1,79 +1,70 @@
-from ...room import Room
-from nonebot.log import logger
-from typing import Dict, Any
-import json
+from ...room.room import Room, RoomRecord
 
-class Room_api(): # 房间数据接口封装
+
+class Room_api:
     def __init__(self, group_id: str, user_id: str):
         self.room = Room(group_id, user_id)
-        
-    def __str__(self) -> str:
-        return self.room.room_token
-        
-    def create_room(self,room_name): # 创建房间
-        self.room.download_room_data()
-        for token in self.room.room_data.keys():
-            if not self.room.room_data[token]["status"] and self.room.room_data[token]["group_id"] == self.room.group_id and "三国杀" in self.room.room_data[token]["room_name"]: # type: ignore
-                logger.warning(f"群内有已经进行的三国杀游戏，无法创建新房间")
-                return "FAILED"
-        re = self.room.create_room(room_name)
-        if re == "ERROR":
-            return "FAILED"
-        self.room.update_room_data()
-        
-    def join_room(self, room_token: str, user_id: str) -> bool: # 加入房间
-        self.room.download_room_data()
-        if room_token in self.room.room_data.keys() and self.room.room_data[room_token]["status"] == True:  # type: ignore
-            if user_id not in self.room.room_data[room_token]["user_ids"]: # type: ignore
-                self.room.room_data[room_token]["user_ids"].append(user_id) # type: ignore
-                self.room.update_room_data()
-                return True
-            else:
-                return False
-        else:
-            return False
-        
-    def lock_room(self, room_token: str): # 锁定房间
-        self.room.download_room_data()
-        self.room.room_data[room_token]["status"] = False  # type: ignore
-        self.room.update_room_data()
-    
-    def quit_room(self, room_token: str, user_id: str): # 退出房间
-        self.room.download_room_data()
-        re = self.room.quit_room(room_token, user_id)
-        self.room.update_room_data()
-        return re
-    
-    def seek_group_rooms(self, group_id: str) -> Dict[str, Any]: # 查找群内所有房间
-        self.room.download_room_data()
-        group_rooms = {}
-        for token, data in self.room.room_data.items():
-            if data["group_id"] == group_id:
-                group_rooms[token] = data
-        logger.info(f"成功查找群{group_id}内的所有房间，共找到{len(group_rooms)}个房间")
-        return group_rooms
 
-class Room_data(): # 房间数据处理封装, 用于对局内获取房间各项数据
-    def __init__(self, room_token: str):
-        self.room_token = room_token
-        self.room_data = {}
-        self.load_room_data()
-        
-    def load_room_data(self): # 加载房间数据
-        all_room_data: Dict[str, Any] = {}
-        with open("/home/sa/room_data.json", "r") as f:
-            all_room_data = json.load(f)
-        if self.room_token in all_room_data.keys():
-            self.room_data = all_room_data[self.room_token]
-        else:
-            logger.error(f"未能找到TOKEN为{self.room_token}的房间数据")
-            return
-        self.user_ids = self.room_data.get("user_ids", [])
-        self.group_id = self.room_data.get("group_id", "")
-        self.status = self.room_data.get("status", False)
-        self.ID = self.room_data.get("ID", -1)
-        self.room_name = self.room_data.get("room_name", "")
-        logger.info(f"成功获取TOKEN为{self.room_token}的房间数据: {self.room_data}")
-        self.room_step = 0  # 房间当前步骤，初始为0
-        logger.info(f"房间{self.room_token}当前步骤成功设定为{self.room_step}")
-        
+    def seek_group_rooms(self) -> dict[str, RoomRecord]:
+        return {
+            token: record for token, record in self.room.get_room_info().items()
+            if "三国杀" in record["room_name"]
+        }
+
+    def create_room(self) -> str | None:
+        rooms = self.seek_group_rooms()
+        if any(
+            not record["status"] or self.room.user_id in record["user_ids"]
+            for record in rooms.values()
+        ):
+            return "FAILED"
+        room_id = max((record["ID"] for record in self.room.room_data.values()), default=0) + 1
+        self.room.create_room(f"三国杀房间{room_id}", room_id)
+        self.room.update_room_data()
+        return None
+
+    def join_room(self, room_token: str) -> bool:
+        rooms = self.seek_group_rooms()
+        record = rooms.get(room_token)
+        user_id = self.room.user_id
+        if not record or not record["status"]:
+            return False
+        if any(user_id in room["user_ids"] for room in rooms.values()):
+            return False
+        record["user_ids"].append(user_id)
+        self.room.update_room_data()
+        return True
+
+    def lock_room(self, room_token: str, max_players: int) -> list[str] | None:
+        rooms = self.seek_group_rooms()
+        if any(not record["status"] for record in rooms.values()):
+            return None
+        record = rooms.get(room_token)
+        if not record:
+            return None
+        user_ids = record["user_ids"]
+        if not 2 <= len(user_ids) <= max_players or user_ids[0] != self.room.user_id:
+            return None
+        record["status"] = False
+        self.room.update_room_data()
+        return list(user_ids)
+
+    def quit_room(self, room_token: str) -> str | None:
+        record = self.seek_group_rooms().get(room_token)
+        if not record or self.room.user_id not in record["user_ids"]:
+            return "NOT_IN_ROOM"
+        if not record["status"]:
+            return "ROOM_CLOSED"
+        record["user_ids"].remove(self.room.user_id)
+        if record["user_ids"]:
+            self.room.update_room_data()
+            return None
+        del self.room.room_data[room_token]
+        self.room.update_room_data()
+        return "DISBANDED"
+
+    def close_room(self, room_token: str):
+        record = self.seek_group_rooms().get(room_token)
+        if record and not record["status"]:
+            del self.room.room_data[room_token]
+            self.room.update_room_data()

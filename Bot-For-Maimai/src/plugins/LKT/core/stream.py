@@ -1,6 +1,5 @@
 from ..libraries import roomdata, constantdata, userdata
 from .divide import role
-from nonebot.log import logger
 
 class Main_step:
     def __init__(self, user_id: str, group_id: str):  
@@ -8,49 +7,20 @@ class Main_step:
         self.group_id = group_id
         self.room_api = roomdata.Room_api(group_id, user_id)
         
-    def create(self):  #STEP0-1:create room
-        self.room_token = self.room_api.room.get_token()
-        try:
-            self.room_id = self.room_api.room.get_id()
-        except Exception as e:
-            logger.error(f"获取房间ID失败：{e}")
-            self.room_id = 1
-        self.room_name = f"三国杀房间{self.room_id}"
-        re = self.room_api.create_room(self.room_name)
-        if re == "FAILED":
-            logger.error("房间创建失败")
-            return "FAILED"
-        
-    def quitr(self):  #QUIT: quit room
-        re = self.room_api.quit_room(self.room_token, self.user_id)
-        return re
-        
-    def gather(self):  #STEP0-2:gather players
-        self.room_api.join_room(self.room_token, self.user_id)
-        
-    def format_data(self):
-        self.user_ids = self.room.user_ids
-        self.group_id = self.room.group_id
-        self.status = self.room.status
-        self.ID = self.room.ID
-        self.room_name = self.room.room_name
-        self.room_step = self.room.room_step
-        logger.info(f"房间{self.room_token}数据格式化完成：{self.room.__dict__}")
-    
-    def confirm(self):  #STEP1-1: Confirm players
-        rooms = self.room_api.seek_group_rooms(self.group_id)
-        record = rooms.get(self.room_token)
-        if not record or not record["status"] or "三国杀" not in record["room_name"]:
+    def create(self):
+        result = self.room_api.create_room()
+        if result is None:
+            self.room_token = self.room_api.room.room_token
+        return result
+
+    def confirm(self):
+        user_ids = self.room_api.lock_room(self.room_token, len(constantdata.generals))
+        if user_ids is None:
             return False
-        if any(not r["status"] and "三国杀" in r["room_name"] for r in rooms.values()):
-            return False
-        self.user_ids = list(record["user_ids"])
-        if not 2 <= len(self.user_ids) <= len(constantdata.generals) or self.user_ids[0] != self.user_id:
-            return False
-        self.room_api.lock_room(self.room_token)
+        self.user_ids = user_ids
         self.room_step = 1
-        return True  # Enough players to start the game
-    
+        return True
+
     def divide(self): #STEP1-2: Divide roles and load cards
         self.divide_role = role(self.user_ids)
         assigned_roles = self.divide_role.assign_roles()
