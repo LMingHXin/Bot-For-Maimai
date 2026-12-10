@@ -1,6 +1,7 @@
 """Update the checkout watched by the deployment process."""
 
 import asyncio
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import subprocess
 
 from nonebot import get_driver, logger
 from nonebot.adapters.onebot.v11 import Bot, Event, GroupMessageEvent
+from nonebot.exception import ActionFailed
 
 from .config import Config
 
@@ -34,6 +36,95 @@ def _pending_path() -> Path:
     return Path(_git("rev-parse", "--absolute-git-dir")) / "bot-update-pending.json"
 
 
+def _write_json(path: Path, data):
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    temporary.replace(path)
+
+
+def _read_history(path: Path) -> list[dict]:
+    if not path.is_file():
+        return []
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _history_path(pending: Path) -> Path:
+    return pending.with_name("bot-update-history.json")
+
+
+def _store_update(pending: Path, data: dict) -> dict:
+    entry = {
+        "time": data.get("time") or datetime.fromtimestamp(
+            pending.stat().st_mtime, timezone.utc
+        ).isoformat(timespec="seconds"),
+        "previous": data["previous"],
+        "target": data["target"],
+        "commits": data.get("commits"),
+    }
+    path = _history_path(pending)
+    history = _read_history(path)
+    if entry not in history:
+        history.append(entry)
+        _write_json(path, history)
+    return entry
+
+
+def _format_entry(entry: dict) -> list[str]:
+    revision = f"{entry['previous'][:12]} → {entry['target'][:12]}"
+    timestamp = datetime.fromisoformat(entry["time"]).astimezone()
+    commits = entry["commits"]
+    lines = [f"{timestamp:%Y-%m-%d %H:%M %Z}｜{revision}"]
+    if not commits:
+        lines.append("这次更新未保存提交说明。")
+    else:
+        lines.extend(line[:240] for line in commits[:15])
+        if len(commits) > 15:
+            lines.append(f"另有 {len(commits) - 15} 条提交。")
+    return ["\n".join(lines[:6]), *(
+        "\n".join(lines[index:index + 5]) for index in range(6, len(lines), 5)
+    )]
+
+
+async def _send_forward(bot: Bot, group_id: int | None, user_id: int, texts: list[str]):
+    # LLBot's group forward example names the sender with uin/name.
+    sender = {"uin": int(bot.self_id), "name": "更新日志"} if group_id is not None else {}
+    nodes = [
+        {
+            "type": "node",
+            "data": {
+                **sender,
+                "content": [{"type": "text", "data": {"text": text}}],
+            },
+        }
+        for text in texts
+    ]
+    if group_id is None:
+        await bot.call_api("send_private_forward_msg", user_id=str(user_id), messages=nodes)
+    else:
+        await bot.call_api("send_group_forward_msg", group_id=group_id, messages=nodes)
+
+
+async def send_update_history(bot: Bot, event: Event, page: int) -> str | None:
+    try:
+        history = await asyncio.to_thread(lambda: _read_history(_history_path(_pending_path())))
+        if not history:
+            return "暂无更新日志。"
+        page_size = 5
+        pages = (len(history) + page_size - 1) // page_size
+        if page > pages:
+            return f"没有第 {page} 页。更新日志共 {pages} 页。"
+        start = (page - 1) * page_size
+        texts = [f"更新日志｜第 {page}/{pages} 页\n查看其他页请发送「更新日志 页码」。"]
+        for entry in history[::-1][start:start + page_size]:
+            texts.extend(_format_entry(entry))
+        group_id = event.group_id if isinstance(event, GroupMessageEvent) else None
+        await _send_forward(bot, group_id, int(event.get_user_id()), texts)
+    except (ActionFailed, OSError, ValueError, subprocess.SubprocessError) as error:
+        logger.warning(f"发送更新日志失败：{type(error).__name__}")
+        return "暂时无法发送合并转发更新日志。"
+    return None
+
+
 def _pull_checkout(session: dict) -> tuple[str, str]:
     previous = _git("rev-parse", "HEAD")
     _git("fetch")
@@ -43,12 +134,14 @@ def _pull_checkout(session: dict) -> tuple[str, str]:
 
     # Record the destination before Git touches files watched by watchfiles.
     pending = _pending_path()
-    temporary = pending.with_suffix(".tmp")
-    temporary.write_text(
-        json.dumps({**session, "previous": previous, "target": target}),
-        encoding="utf-8",
-    )
-    temporary.replace(pending)
+    commits = _git("log", "--format=%h %s", f"{previous}..{target}").splitlines()
+    _write_json(pending, {
+        **session,
+        "previous": previous,
+        "target": target,
+        "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "commits": commits,
+    })
     try:
         _git("merge", "--ff-only", target)
     except subprocess.CalledProcessError:
@@ -77,11 +170,19 @@ async def notify_update_after_restart(bot: Bot):
             pending, data = ready
             revision = f"{data['previous'][:12]} → {data['target'][:12]}"
             logger.info(f"代码更新成功 {revision}，操作者 QQ {data['user_id']}")
+            entry = await asyncio.to_thread(_store_update, pending, data)
             message = f"更新成功（{revision}），机器人已重新上线。"
-            if data["group_id"] is None:
-                await bot.send_private_msg(user_id=data["user_id"], message=message)
-            else:
-                await bot.send_group_msg(group_id=data["group_id"], message=message)
+            try:
+                await _send_forward(
+                    bot, data["group_id"], data["user_id"], [message, *_format_entry(entry)]
+                )
+            except ActionFailed as error:
+                logger.warning(f"更新日志合并转发失败：{type(error).__name__}")
+                message += " 可发送「更新日志」重试查看。"
+                if data["group_id"] is None:
+                    await bot.send_private_msg(user_id=data["user_id"], message=message)
+                else:
+                    await bot.send_group_msg(group_id=data["group_id"], message=message)
             pending.unlink()
         except Exception as error:
             logger.warning(f"更新通知处理失败，将在下次连接时重试：{type(error).__name__}")
