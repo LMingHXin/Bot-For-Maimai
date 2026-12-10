@@ -1,41 +1,24 @@
-import json
+from ...data_paths import read_data, write_data
 
-class data():
-    def __init__(self) -> None:
-        self.userlib = {str: list}
-        with open("/home/sa/maiscoreupdate_userlib.json", "r", encoding="utf-8") as f:
-            self.userlib = json.load(f)
-        '''{
-            "User_Id":[TOKEN, dftoken]
-            }'''
-    
+
+_FILENAME = "maiscoreupdate_userlib.json"
+
+
+class data:
     def get_user_token(self, user_id: int) -> str:
-        with open("/home/sa/maiscoreupdate_userlib.json", "r", encoding="utf-8") as f:
-            self.userlib = json.load(f)
-        try:
-            print(self.userlib[str(user_id)])
-        except:
-            pass
-        try:
-            token = self.userlib[str(user_id)][0]
-            return token
-        except:
-            return ""
-        
+        return self._get_token(user_id, 0)
+
     def get_user_dftoken(self, user_id: int) -> str:
-        with open("/home/sa/maiscoreupdate_userlib.json", "r", encoding="utf-8") as f:
-            self.userlib = json.load(f)
-        try:
-            token = self.userlib[str(user_id)][1]
-            return token
-        except:
-            return ""
-        
-    def check_user_exist(self, user_id: int) -> bool:
-        with open("/home/sa/maiscoreupdate_userlib.json", "r", encoding="utf-8") as f:
-            self.userlib = json.load(f)
-        try:
-            _ = self.userlib[str(user_id)]
-            return True
-        except:
-            return False
+        return self._get_token(user_id, 1)
+
+    def _get_token(self, user_id: int, index: int) -> str:
+        tokens = read_data(_FILENAME).get(str(user_id), [])
+        return tokens[index] if index < len(tokens) else ""
+
+    def bind_token(self, user_id: int, index: int, token: str):
+        users = read_data(_FILENAME)
+        tokens = users.setdefault(str(user_id), ["", ""])
+        while len(tokens) <= index:
+            tokens.append("")
+        tokens[index] = token
+        write_data(_FILENAME, users)

@@ -11,6 +11,7 @@ from nonebot import get_driver, logger
 from nonebot.adapters.onebot.v11 import Bot, Event, GroupMessageEvent
 from nonebot.exception import ActionFailed
 
+from ...data_paths import data_path, write_data
 from .config import Config
 
 _update_lock = asyncio.Lock()
@@ -32,24 +33,23 @@ def _git(*args: str) -> str:
     return result.stdout.strip()
 
 
-def _pending_path() -> Path:
-    return Path(_git("rev-parse", "--absolute-git-dir")) / "bot-update-pending.json"
+_PENDING_FILE = "bot-update-pending.json"
+_HISTORY_FILE = "bot-update-history.json"
 
 
-def _write_json(path: Path, data):
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    temporary.replace(path)
+def _update_read_path(filename: str) -> Path:
+    path = data_path(filename)
+    if path.exists():
+        return path
+    return Path(_git("rev-parse", "--absolute-git-dir")) / filename
 
 
-def _read_history(path: Path) -> list[dict]:
-    if not path.is_file():
+def _read_history() -> list[dict]:
+    path = _update_read_path(_HISTORY_FILE)
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
         return []
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-def _history_path(pending: Path) -> Path:
-    return pending.with_name("bot-update-history.json")
 
 
 def _store_update(pending: Path, data: dict) -> dict:
@@ -61,11 +61,10 @@ def _store_update(pending: Path, data: dict) -> dict:
         "target": data["target"],
         "commits": data.get("commits"),
     }
-    path = _history_path(pending)
-    history = _read_history(path)
+    history = _read_history()
     if entry not in history:
         history.append(entry)
-        _write_json(path, history)
+        write_data(_HISTORY_FILE, history)
     return entry
 
 
@@ -106,7 +105,7 @@ async def _send_forward(bot: Bot, group_id: int | None, user_id: int, texts: lis
 
 async def send_update_history(bot: Bot, event: Event, page: int) -> str | None:
     try:
-        history = await asyncio.to_thread(lambda: _read_history(_history_path(_pending_path())))
+        history = await asyncio.to_thread(_read_history)
         if not history:
             return "暂无更新日志。"
         page_size = 5
@@ -133,9 +132,9 @@ def _pull_checkout(session: dict) -> tuple[str, str]:
         return previous, previous
 
     # Record the destination before Git touches files watched by watchfiles.
-    pending = _pending_path()
+    pending = data_path(_PENDING_FILE)
     commits = _git("log", "--format=%h %s", f"{previous}..{target}").splitlines()
-    _write_json(pending, {
+    write_data(_PENDING_FILE, {
         **session,
         "previous": previous,
         "target": target,
@@ -151,7 +150,7 @@ def _pull_checkout(session: dict) -> tuple[str, str]:
 
 
 def _ready_notification(bot_id: str):
-    pending = _pending_path()
+    pending = _update_read_path(_PENDING_FILE)
     if not pending.is_file():
         return None
     data = json.loads(pending.read_text(encoding="utf-8"))

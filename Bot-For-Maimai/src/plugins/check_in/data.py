@@ -1,4 +1,6 @@
-import time, json
+import time
+
+from ...data_paths import read_data, write_data
 
 class Time:
     def __init__(self, usr_id: int, group_id: int):
@@ -18,34 +20,13 @@ class Time:
         
 class CheckInData:
     def __init__(self, usr_id: int, group_id: int):
-        self.usr_id = usr_id
-        self.group_id = group_id
+        self.key = str((usr_id, group_id))
         self.timestamp = int(time.time())
-        self.data = {}
-    
+
     def get_user_data(self) -> int:
-        """Retrieve or create a Time object for the given user and group."""
-        with open("/home/sa/check_in_data.json", "r") as f:
-            self.data = json.load(f)
-        key = (self.usr_id, self.group_id)
-        key = str(key)
-        if key not in self.data:
-            self.data[key] = 0
-        return self.data[key]
-    
+        return read_data("check_in_data.json").get(self.key, 0)
+
     def update_check_in(self):
-        """Update the check-in timestamp for the given user and group."""
-        with open("/home/sa/check_in_data.json", "r") as f:
-            self.data = json.load(f)
-        t = Time(self.usr_id, self.group_id)
-        key = (self.usr_id, self.group_id)
-        key = str(key)
-        if key in self.data:
-            self.data[key] = self.timestamp
-        else:
-            self.data[key] = self.timestamp
-        with open("/home/sa/check_in_data.json", "w") as f:
-            covdata = {str(k): v for k, v in self.data.items()}
-            json.dump(covdata, f)
-        
-        
+        data = read_data("check_in_data.json")
+        data[self.key] = self.timestamp
+        write_data("check_in_data.json", data)

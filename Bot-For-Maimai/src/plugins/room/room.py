@@ -1,9 +1,9 @@
-import json
 import os
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from typing import TypedDict
 from uuid import uuid4
+
+from ...data_paths import read_data, write_data
 
 
 class RoomRecord(TypedDict):
@@ -21,15 +21,11 @@ class Room:
         self.group_id = group_id
         self.user_id = user_id
         self.room_token = uuid4().hex
-        self.path = Path(os.environ.get("BOT_ROOM_DATA_PATH", "/home/sa/room_data.json"))
         self.room_data: dict[str, RoomRecord] = {}
 
     def download_room_data(self):
-        try:
-            with self.path.open(encoding="utf-8") as file:
-                self.room_data = json.load(file)
-        except FileNotFoundError:
-            self.room_data = {}
+        legacy = os.environ.get("BOT_ROOM_DATA_PATH")
+        self.room_data = read_data("room_data.json", legacy_path=Path(legacy) if legacy else None)
 
     def create_room(self, room_name: str, room_id: int):
         self.room_data[self.room_token] = {
@@ -41,18 +37,7 @@ class Room:
         }
 
     def update_room_data(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary_path = None
-        try:
-            with NamedTemporaryFile(
-                mode="w", encoding="utf-8", dir=self.path.parent, delete=False
-            ) as file:
-                temporary_path = Path(file.name)
-                json.dump(self.room_data, file, ensure_ascii=False)
-            temporary_path.replace(self.path)
-        finally:
-            if temporary_path is not None:
-                temporary_path.unlink(missing_ok=True)
+        write_data("room_data.json", self.room_data)
 
     def get_room_info(self) -> dict[str, RoomRecord]:
         self.download_room_data()

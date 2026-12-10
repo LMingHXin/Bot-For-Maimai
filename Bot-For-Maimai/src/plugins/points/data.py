@@ -1,43 +1,18 @@
-import json
+from ...data_paths import read_data, write_data
 
 
-
-class PointsData():
+class PointsData:
     def __init__(self, usr_id: int, group_id: int):
         self.usr_id = usr_id
-        self.group_id = group_id
-        self.data = {}
-        
+        self.group_id = str(group_id)
+        self.key = str((self.usr_id, self.group_id))
+
     def update_points(self, points: int):
-        bread_data = {}
-        """Update the points for the given user and group."""
-        with open("/home/sa/points_data.json", "r") as f:
-            self.data = json.load(f)
-        with open("/home/sa/bread_data.json", "r") as f:
-            bread_data = json.load(f)
-        print(bread_data)
-        self.group_id = str(self.group_id)
-        if str(self.usr_id) not in bread_data[self.group_id].keys(): # type: ignore
-            raw = 1
-        else:
-            raw = 1 + bread_data[self.group_id][str(self.usr_id)]["level"]/20 # type: ignore
-        key = (self.usr_id, self.group_id)
-        key = str(key)
-        if key in self.data:
-            self.data[key] += points*raw
-        else:
-            self.data[key] = points*raw
-        with open("/home/sa/points_data.json", "w") as f:
-            json.dump(self.data, f)
-            
+        data = read_data("points_data.json")
+        bread_data = read_data("bread_data.json")
+        level = bread_data.get(self.group_id, {}).get(str(self.usr_id), {}).get("level", 0)
+        data[self.key] = data.get(self.key, 0) + points * (1 + level / 20)
+        write_data("points_data.json", data)
+
     def get_points(self) -> float:
-        """Retrieve the points for the given user and group."""
-        with open("/home/sa/points_data.json", "r") as f:
-            self.data = json.load(f)
-        key = (self.usr_id, self.group_id)
-        key = str(key)
-        if key not in self.data:
-            self.data[key] = 0
-        with open("/home/sa/points_data.json", "w") as f:
-            json.dump(self.data, f)
-        return self.data[key]
+        return read_data("points_data.json").get(self.key, 0)
