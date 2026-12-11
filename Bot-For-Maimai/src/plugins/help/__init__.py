@@ -10,7 +10,7 @@ from .config import Config
 __plugin_meta__ = PluginMetadata(
     name="help",
     description="查看机器人功能和常用命令。",
-    usage="群里 @机器人 后发送 /help 或帮助。发送 /help 功能名 查看详情。",
+    usage="群里 @机器人 后发送 /help 或帮助。功能详情可直接发送 /help 功能名 或 功能名帮助。",
     config=Config,
 )
 
@@ -19,21 +19,19 @@ config = get_plugin_config(Config)
 
 menu_image = Path(__file__).with_name("menu.png")
 DATE_HELP = (
-    "群活动格式：月活动 [--时长] [--开始时间] [--备注] [--人数上限] [@邀请对象]\n"
-    "例：月周末聚餐 --2h --2026-12-05T19:30 --门口集合 --6 @小明\n"
-    "参数按顺序填写，任意一项均可省略，只发「月周末聚餐」也能创建。\n"
-    "时长单位为 d（天）、h（小时）、min（分钟）、s（秒）。"
-    "开始时间使用北京时间，格式为 YYYY-MM-DDTHH:MM，也可在日期和时间之间用空格。"
-    "人数上限包含发起者。\n"
-    "默认在开始前 1 小时 @ 已报名成员和邀请对象，距开始不足 1 小时则立即提醒。"
-    "活动开始时再 @ 当时已报名的成员。未填开始时间时，只立即提醒邀请对象。\n"
-    "活动在结束后 24 小时过期。未填时长时，以开始时间作为结束时间。"
-    "未填开始时间时，从发起时起算。\n"
-    "发起活动也可用「约活动」或「🈷活动」。\n"
-    "以下命令在群里 @机器人 后发送，/ 为示例前缀。\n"
-    "/参加约 ID（/join_date、/jdate）报名；/退出约 ID（/quit_date、/qdate）退出。\n"
-    "/约列表（/list_date、/ldate）查看本群活动；/我的约会（/my_date、/mdate、/md）查看已报名活动。\n"
-    "管理员可用 /约设置（/date_setting、/dsetting），例如 /约设置 查看设置 或 /约设置 删除约会 ID。"
+    "【创建群活动】仅在已启用约会功能的群内使用。\n"
+    "月活动 [--时长] [--开始时间] [--备注] [--人数上限] [@邀请对象]\n"
+    "例如：月周末聚餐 --2h --2027-01-09T19:30 --门口集合 --6 @小明\n"
+    "也可以用「约」或「🈷」开头。可选参数按顺序写，可省略，只发「月周末聚餐」也能创建。\n"
+    "时长支持 d、h、min、s。开始时间用北京时间，日期和时间之间可用 T 或空格。人数上限包含发起者。\n\n"
+    "【报名与管理】以下命令在群里 @机器人，/ 为示例前缀。\n"
+    "• /参加约 ID（/join_date、/jdate）报名，/退出约 ID（/quit_date、/qdate）退出。\n"
+    "• /约列表（/list_date、/ldate）查看本群活动，/我的约会（/my_date、/mdate、/md）查看已报名活动。\n"
+    "• 管理员可用 /约设置（/date_setting、/dsetting）。"
+    "例如：/约设置 查看设置、/约设置 删除约会 ID。\n\n"
+    "【提醒】默认开场前 1 小时提醒已报名成员和邀请对象。距开场不足 1 小时时立即提醒，"
+    "开场时再提醒当时已报名的成员。未填开始时间时，只立即提醒邀请对象。"
+    "未填时长时以开始时间作为结束时间，未填开始时间时从发起时算起。活动结束 24 小时后过期。"
 )
 
 TOPICS = {
@@ -66,8 +64,12 @@ TOPICS = {
         "只看三国杀房间用 /查找三国杀房间（/seek_ktt、/查找ktt房间）。"
     ),
     "舞萌": (
-        "舞萌成绩｜私聊机器人发送 /maibind 舞萌TOKEN 和 /dfbind 水鱼TOKEN 完成绑定。\n"
-        "然后发送 /导（/maiscoreupdate），将舞萌成绩同步到水鱼查分器。"
+        "【成绩同步】将机台上的舞萌 DX 成绩导入水鱼查分器。\n"
+        "1. 私聊机器人发送 /maibind 舞萌TOKEN。\n"
+        "2. 私聊发送 /dfbind 水鱼TOKEN。请勿在群里发送凭据。\n"
+        "3. 发送 /导（/maiscoreupdate）请求同步。同步后可在水鱼查分器查看成绩。\n\n"
+        "【舞萌 DX 查询】若服务器已启用第三方舞萌查询插件，可发送 b50 查看 Best 50。"
+        "查询失败时请检查该插件的查分器配置与授权，尤其是在 /dfbind 有多个回复时。"
     ),
     "面包": (
         "面包｜以下为群聊命令。\n"
@@ -85,8 +87,17 @@ TOPICS = {
     ),
     "版本": "版本｜群里 @机器人 后发送 /版本（/version、/v），查看当前版本和开发者信息。",
     "更新": (
-        "更新｜管理员发送「更新」或 update 提交部署，发送 check 检查最新版本。发送 status 查看运行状态。\n"
-        "发送「更新日志」「日志」、history 或 log 查看历史。管理员可发送 rollback 提交号 回滚已部署版本。发送「更新日志 2」查看第 2 页。"
+        "【服务器更新】以下指令直接发送，不用加 / 或 @机器人。\n"
+        "• status / 更新状态：查看当前提交和宿主机执行器最近的进度。\n"
+        "• history / log / 更新日志 / 日志：以合并转发查看成功部署记录，"
+        "每页 5 条。例如发送「更新日志 2」查看第 2 页。\n"
+        "• check / 检查更新：管理员查看当前与远端提交及待更新摘要。这个操作不会切换容器。\n"
+        "• update / 更新：管理员提交部署。执行器拉取远端、构建镜像并检查依赖，"
+        "随后重建 NoneBot 容器。机器人重连并通过就绪检查后，向原会话发送更新结果。\n"
+        "• rollback 提交号 / 回滚 提交号：管理员恢复已部署版本。"
+        "输入完整提交号或至少 7 位的唯一前缀。\n\n"
+        "收到「任务已提交」后可发送 status 等待结果。拉取或构建较慢时无需重复发起任务。"
+        "失败原因会回复到会话，服务器端详细日志用 journalctl -u qqbot-updater.service 查看。"
     ),
 }
 TOPIC_ALIASES = {
@@ -94,7 +105,9 @@ TOPIC_ALIASES = {
     "lkt": "三国杀", "ktt": "三国杀", "房间信息": "房间", "room": "房间",
     "舞萌成绩": "舞萌", "maimai": "舞萌", "maiscoreupdate": "舞萌",
     "bread": "面包", "签到": "积分", "points": "积分", "check_in": "积分",
-    "version": "版本", "update": "更新", "日志": "更新", "log": "更新",
+    "version": "版本", "update": "更新", "更新日志": "更新", "更新状态": "更新",
+    "检查更新": "更新", "回滚": "更新", "日志": "更新", "log": "更新",
+    "history": "更新", "status": "更新", "check": "更新", "rollback": "更新",
 }
 
 
@@ -103,7 +116,7 @@ def parse_help_request(text: str, addressed: bool) -> str | None:
     if addressed and text in {"/help", "帮助", "/帮助", "/h"}:
         return ""
     words = text.split(maxsplit=1)
-    if len(words) == 2 and words[0] == "/help":
+    if len(words) == 2 and words[0].casefold() in {"/help", "帮助", "/帮助"}:
         return words[1].casefold()
     legacy_help = {
         "/date_help": "约会", "/dhelp": "约会",
@@ -146,5 +159,5 @@ async def handle_help(state: T_State):
     else:
         response = TOPICS.get(TOPIC_ALIASES.get(topic, topic))
         if response is None:
-            response = f"没有这个功能的帮助。可用主题：{'、'.join(TOPICS)}。"
+            response = f"没有这个功能的帮助。可用主题：{'、'.join(TOPICS)}。\n例如：/help 更新 或 更新帮助。"
     await help.finish(response)
