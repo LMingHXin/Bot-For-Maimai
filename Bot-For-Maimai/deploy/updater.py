@@ -80,10 +80,13 @@ def restart(image):
 
 def wait_ready():
     for _ in range(90):
-        if READY.is_file():
+        probe = read(READY, {})
+        if probe.get("ready") is True:
             return
+        if probe.get("missing"):
+            raise RuntimeError("NoneBot 已连接，但插件未加载：" + "、".join(probe["missing"]))
         time.sleep(1)
-    raise RuntimeError("90 秒内未确认插件加载和 LLBot 连接")
+    raise RuntimeError("90 秒内没有收到 NoneBot 的就绪报告，请检查容器日志和数据挂载")
 
 
 def recover(tx):
@@ -95,7 +98,6 @@ def recover(tx):
     READY.unlink(missing_ok=True)
     restart(tx["image"])
     wait_ready()
-    JOURNAL.unlink()
 
 
 def execute(job):
@@ -174,6 +176,28 @@ def execute(job):
             "previous": before, "target": target, "commits": commits}
 
 
+def process_job(job):
+    try:
+        if not re.fullmatch("[0-9a-f]{32}", job["id"]):
+            raise ValueError("无效任务号")
+        if JOURNAL.exists():
+            raise RuntimeError("发现上次中断的切换")
+        return execute(job)
+    except Exception as error:
+        print(f"任务失败：{error}", flush=True)
+        message = f"任务失败：{error}"
+        if JOURNAL.exists():
+            try:
+                recover(read(JOURNAL))
+            except Exception as recovery_error:
+                print(f"恢复未确认：{recovery_error}", flush=True)
+                save(STATE / "failed-recovery.json", read(JOURNAL))
+                message += f"。已停止自动重试，恢复未确认：{recovery_error}"
+            else:
+                message += "。原版本已恢复上线。"
+        return {"message": message}
+
+
 def main():
     import fcntl
 
@@ -190,19 +214,7 @@ def main():
                 continue
             if REQUEST.exists():
                 job = read(REQUEST)
-                try:
-                    if not re.fullmatch("[0-9a-f]{32}", job["id"]):
-                        raise ValueError("无效任务号")
-                    if JOURNAL.exists():
-                        raise RuntimeError("发现上次中断的切换")
-                    result = execute(job)
-                except Exception as exc:
-                    print(f"任务失败：{exc}", flush=True)
-                    message = f"任务失败：{exc}"
-                    if JOURNAL.exists():
-                        recover(read(JOURNAL))
-                        message += "。原版本已恢复上线。"
-                    result = {"message": message}
+                result = process_job(job)
                 save(RESULT, {**job, **result})
                 JOURNAL.unlink(missing_ok=True)
                 status(result["message"].splitlines()[0])

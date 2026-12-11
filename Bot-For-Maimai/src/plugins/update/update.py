@@ -173,16 +173,23 @@ def _mark_ready():
     # NoneBot can keep running after an individual plugin fails to import.
     from pkgutil import iter_modules
 
-    loaded = {p.module_name for p in get_loaded_plugins()}
+    loaded = set()
+    for plugin in get_loaded_plugins():
+        filename = getattr(plugin.module, "__file__", None)
+        if filename:
+            loaded.add(Path(filename).resolve())
+
     missing = []
     for directory in (Path("/app/plugins"), Path("/app/maimai_plugins")):
         for module in iter_modules([str(directory)]):
-            if not module.name.startswith("_") and f"{directory.name}.{module.name}" not in loaded:
-                missing.append(module.name)
+            if module.name.startswith("_"):
+                continue
+            spec = module.module_finder.find_spec(module.name)
+            if spec and spec.origin and Path(spec.origin).resolve() not in loaded:
+                missing.append(f"{directory.name}/{module.name}")
+    write_data("updater-ready.json", {"ready": not missing, "missing": missing})
     if missing:
         logger.error(f"插件未就绪：{', '.join(missing)}")
-    else:
-        write_data("updater-ready.json", {"ready": True})
 
 
 async def _deliver_results(bot: Bot):
@@ -214,7 +221,10 @@ async def _deliver_results(bot: Bot):
 
 @get_driver().on_bot_connect
 async def start_manager(bot: Bot):
-    _mark_ready()
+    try:
+        _mark_ready()
+    except Exception:
+        logger.exception("无法写入更新就绪报告")
     task = _tasks.get(bot.self_id)
     if task is None or task.done():
         _tasks[bot.self_id] = asyncio.create_task(_deliver_results(bot))
