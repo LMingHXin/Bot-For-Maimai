@@ -30,8 +30,8 @@ update = on_message(rule=is_update_message, priority=0, block=True)
 
 
 @update.handle()
-async def handle_update(event: MessageEvent):
-    await update.finish(await update_checkout(event, config))
+async def handle_update(bot: Bot, event: MessageEvent):
+    await update.finish(await update_checkout(bot, event, config))
 
 
 def _log_request(event: MessageEvent):

@@ -187,7 +187,7 @@ async def notify_update_after_restart(bot: Bot):
             logger.warning(f"更新通知处理失败，将在下次连接时重试：{type(error).__name__}")
 
 
-async def update_checkout(event: Event, config: Config) -> str:
+async def update_checkout(bot: Bot, event: Event, config: Config) -> str:
     user_id = event.get_user_id()
     if int(user_id) not in config.master_qq:
         return "非管理员权限，无法更新。"
@@ -195,6 +195,11 @@ async def update_checkout(event: Event, config: Config) -> str:
         return "正在更新，请稍后再试。"
 
     async with _update_lock:
+        try:
+            await bot.send(event, "正在拉取更新，请稍候。")
+        except ActionFailed as error:
+            logger.warning(f"发送更新进度失败：{type(error).__name__}")
+
         try:
             session = {
                 "bot_id": str(event.self_id),
@@ -205,7 +210,14 @@ async def update_checkout(event: Event, config: Config) -> str:
         except subprocess.CalledProcessError as error:
             logger.error(f"代码更新失败，操作者 QQ {user_id}，Git 退出码 {error.returncode}")
             return "更新失败，请查看后台日志。"
-        except (OSError, subprocess.TimeoutExpired) as error:
+        except subprocess.TimeoutExpired as error:
+            # Log the Git subcommand only. Arguments may contain deployment details.
+            command = error.cmd[1]
+            logger.error(f"代码更新超时，操作者 QQ {user_id}，git {command} 超过 {error.timeout:g} 秒")
+            if command == "fetch":
+                return "拉取更新超时，请检查 NoneBot 容器到 Git 远程仓库的连接。"
+            return f"更新超时（git {command}），请查看后台日志。"
+        except OSError as error:
             logger.error(f"代码更新失败，操作者 QQ {user_id}，{type(error).__name__}")
             return "更新失败，请查看后台日志。"
 
