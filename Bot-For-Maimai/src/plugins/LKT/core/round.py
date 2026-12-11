@@ -12,6 +12,7 @@ SLOTS.update(dict.fromkeys(("八卦阵", "仁王盾"), "防具"))
 SLOTS.update(dict.fromkeys(("绝影", "爪黄飞电", "的卢"), "防御马"))
 SLOTS.update(dict.fromkeys(("大宛", "赤兔", "紫骍"), "进攻马"))
 SUITS = ("黑桃", "梅花", "红桃", "方块")
+COUNTER_SECONDS = 15
 TARGETED = {"杀", "顺手牵羊", "过河拆桥", "决斗", "乐不思蜀", "借刀杀人"}
 FEMALE = {"甄姬", "黄月英", "大乔", "孙尚香", "貂蝉"}
 WEI = {"曹操", "司马懿", "夏侯惇", "张辽", "许褚", "郭嘉", "甄姬"}
@@ -49,6 +50,13 @@ class Roundloop:
         lord.max_health += 1
         lord.change_health(1)
         self.messages = []
+        self.counter_window = None
+        self.counter_name = None
+        self.card_window = None
+        self.card_prompt = None
+        self.choice_enabled = True
+        self.response_prompt = None
+        self.actions = []
         for player in self.players.values():
             self.draw(player, 4)
         self.flow = self.turns()
@@ -69,6 +77,11 @@ class Roundloop:
         player.hand.extend(cards)
         if cards:
             self.say("摸牌：" + "、".join(map(str, cards)), player.user_id)
+            self.say(self.hand_text(player), player.user_id)
+
+    @staticmethod
+    def hand_text(player):
+        return "当前手牌：" + ("、".join(map(str, player.hand)) or "无")
 
     def living(self):
         return [uid for uid in self.seats if self.players[uid].alive]
@@ -95,23 +108,26 @@ class Roundloop:
             turn = " 当前回合" if uid == self.current and self.game.room_step == 3 else ""
             equipment = "、".join(f"{slot}={c.name}" for slot, c in p.equipment.items()) or "无"
             life = "阵亡" if not p.alive else ("濒死" if p.health <= 0 else "存活")
-            rows.append(f"{uid} {p.general}{lord} {p.health}/{p.max_health} {life}{turn} 装备：{equipment}")
+            rows.append(f"<@{uid}> {p.general}{lord} {p.health}/{p.max_health} {life}{turn} 装备：{equipment}")
         return "\n".join(rows)
 
     def advance(self, answer=None):
+        self.response_prompt = None
         try:
             self.allowed = set(self.flow.send(answer))
         except StopIteration:
             self.allowed = set()
         for uid, player in self.players.items():
             player.IS_CARDING = uid in self.allowed and player.alive
+        if answer is not None:
+            self.actions.append(answer)
 
     def handle(self, uid, text):
         words = text.split()
-        if uid not in self.allowed or not words or self.game.room_step != 3:
+        if self.card_window is not None or uid not in self.allowed or not words or self.game.room_step != 3:
             return
         if words[0] == "手牌":
-            self.say("手牌：" + ("、".join(map(str, self.players[uid].hand)) or "无"), uid)
+            self.say(self.hand_text(self.players[uid]), uid)
             return
         if words[0] in self.commands:
             self.advance((uid, words))
@@ -120,6 +136,7 @@ class Roundloop:
         "酒", "结束", "结束回合", "弃牌", "过", "放弃", "发动", "手牌", "判定", "选择"}
 
     def ask(self, ids, prompt):
+        self.response_prompt = prompt
         self.say(prompt)
         return (yield ids)
 
@@ -137,6 +154,26 @@ class Roundloop:
     @staticmethod
     def find(player, name):
         return next((c for c in player.hand if name in (c.name, str(c))), None)
+
+    def choose_card(self, player, name, eligible=lambda card: True):
+        cards = [c for c in player.hand if name in (c.name, str(c)) and eligible(c)]
+        if not self.choice_enabled or len({c.suit for c in cards}) < 2:
+            return cards[0] if cards else None
+        self.card_window = object()
+        self.card_prompt = "请选择要打出的牌，15 秒内私聊回复序号，超时随机出牌。\n" + "\n".join(
+            f"{i}. {card}" for i, card in enumerate(cards, 1)
+        )
+        self.say(self.card_prompt, player.user_id)
+        _, words = yield [player.user_id]
+        while words != ["card_timeout"]:
+            if words[0] in {str(i) for i in range(1, len(cards) + 1)}:
+                card = cards[int(words[0]) - 1]
+                break
+            _, words = yield [player.user_id]
+        else:
+            card = self.rng.choice(cards)
+        self.card_window = self.card_prompt = None
+        return card
 
     def spend(self, player, card):
         self.remove_hand(player, card)
@@ -157,19 +194,33 @@ class Roundloop:
         canceled = False
         while True:
             ids = {i for i in self.living() if self.find(self.players[i], "无懈可击")}
+            if ids:
+                self.counter_window = object()
+                self.counter_name = name
+                self.say(f"{name} 等待无懈可击。持牌者可在群内或私聊回复「无懈可击」或「过」。"
+                         f"{COUNTER_SECONDS} 秒后未响应者自动跳过。")
             while ids:
-                for uid in ids:
-                    self.say(f"{name} 结算中，可回复「无懈可击」或「过」。", uid)
                 uid, words = yield ids
                 if words[0] in ("过", "放弃"):
                     ids.remove(uid)
                 elif words[0] == "无懈可击":
-                    self.spend(self.players[uid], self.find(self.players[uid], "无懈可击"))
+                    player = self.players[uid]
+                    card = yield from self.choose_card(player, "无懈可击")
+                    self.spend(player, card)
                     canceled = not canceled
-                    self.say(f"{uid} 打出了无懈可击。")
+                    self.say(f"<@{uid}> 打出了无懈可击。")
                     break
             else:
+                self.counter_window = None
+                self.counter_name = None
                 return canceled
+
+    def expire_counter(self, window):
+        """仅跳过同一次无懈窗口，后续出杀、救援等响应仍由玩家决定。"""
+        for uid in tuple(self.allowed):
+            if window is not self.counter_window or window is None:
+                break
+            self.handle(uid, "过")
 
     def judge(self, player, keep_black=False):
         card = self.take()
@@ -182,6 +233,7 @@ class Roundloop:
                 _, words = yield from self.ask([uid], "鬼才：回复「鬼才 手牌名」改判，或「过」。")
                 replacement = self.find(wizard, words[-1])
                 if words[0] == "鬼才" and replacement:
+                    replacement = yield from self.choose_card(wizard, words[-1])
                     self.remove_hand(wizard, replacement)
                     self.discard.append(card)
                     card = replacement
@@ -207,13 +259,18 @@ class Roundloop:
                 continue
             card = self.find(rescuer, words[-1])
             emergency = words[0] == "急救" and "急救" in rescuer.skill and uid != self.current
-            if card and (card.name in ("桃", "酒") or emergency and card.red):
+            def eligible(card):
+                return card.name in ("桃", "酒") or emergency and card.red
+
+            if self.choice_enabled:
+                card = yield from self.choose_card(rescuer, words[-1], eligible)
+            if card and eligible(card):
                 self.spend(rescuer, card)
                 bonus = (player.role == "主公" and "救援" in player.skill and rescuer is not player
                          and rescuer.general in {"孙权", "甘宁", "吕蒙", "黄盖", "周瑜", "大乔", "陆逊", "孙尚香"}
                          and card.name == "桃")
                 player.change_health(1 + bonus)
-                self.say(f"{uid} 救援，{player.general} 当前体力 {player.health}")
+                self.say(f"<@{uid}> 救援，{player.general} 当前体力 {player.health}")
         if player.health > 0:
             yield from self.after_damage(player, amount, source, cause)
             return
@@ -233,8 +290,9 @@ class Roundloop:
                 source.hand.clear()
                 source.equipment.clear()
         else:
-            roles = "、".join(f"{i}（{p.general}，{p.role}）" for i, p in self.players.items())
-            self.say(f"游戏结束。胜者：{'、'.join(winners)}。身份：{roles}")
+            roles = "、".join(f"<@{i}>（{p.general}，{p.role}）" for i, p in self.players.items())
+            winner_mentions = "、".join(f"<@{i}>" for i in winners)
+            self.say(f"游戏结束。胜者：{winner_mentions}。身份：{roles}")
 
     def after_damage(self, p, amount, source, cause):
         if source is None:
@@ -302,9 +360,13 @@ class Roundloop:
             normal = words[0] == needed and card.name == needed
             dragon = words[0] == "龙胆" and "龙胆" in player.skill and {needed, card.name} == {"闪", "杀"}
             conversion = (needed, words[0]) in (("杀", "武圣"), ("闪", "倾国"))
-            if normal or dragon or (conversion and words[0] in player.skill and card.red == (needed == "杀")):
-                self.spend(player, card)
-                return True
+            if normal or dragon or (conversion and words[0] in player.skill and (self.choice_enabled or card.red == (needed == "杀"))):
+                card = yield from self.choose_card(
+                    player, words[-1], lambda c: not conversion or c.red == (needed == "杀")
+                )
+                if card:
+                    self.spend(player, card)
+                    return True
 
     def attack(self, source, target, card):
         weapon = self.weapon(source)
@@ -360,7 +422,7 @@ class Roundloop:
         if weapon == "青龙偃月刀" and self.find(source, "杀"):
             _, words = yield from self.ask([source.user_id], "青龙偃月刀：可再出一张杀，或回复「过」。")
             if words[0] == "杀":
-                follow = self.find(source, "杀")
+                follow = yield from self.choose_card(source, "杀")
                 self.spend(source, follow)
                 yield from self.attack(source, target, follow)
         if weapon == "贯石斧" and len(source.hand) >= 2:
@@ -400,7 +462,7 @@ class Roundloop:
                 if (yield from self.canceled(name)):
                     continue
                 while pool:
-                    _, words = yield from self.ask([uid], f"{uid} 输入「选择 牌名」：" + "、".join(map(str, pool)))
+                    _, words = yield from self.ask([uid], f"<@{uid}> 输入「选择 牌名」：" + "、".join(map(str, pool)))
                     choice = next((c for c in pool if words[-1] in (c.name, str(c))), None)
                     if choice and words[0] == "选择":
                         self.players[uid].hand.append(choice)
@@ -419,7 +481,10 @@ class Roundloop:
         elif name == "决斗":
             defender, attacker = target, source
             while True:
-                for _ in range(2 if "无双" in attacker.skill else 1):
+                required = 2 if "无双" in attacker.skill else 1
+                for number in range(1, required + 1):
+                    if required == 2:
+                        self.say(f"无双：{defender.general} 需要打出第 {number}/2 张杀。")
                     if not (yield from self.respond(defender, "杀")):
                         yield from self.damage(defender, 1 + ("裸衣" in self.used and attacker.user_id == self.current), attacker)
                         return
@@ -429,7 +494,7 @@ class Roundloop:
             while words[0] not in ("过", "放弃") and not (words[0] == "杀" and self.find(target, "杀")):
                 _, words = yield [target.user_id]
             if words[0] == "杀":
-                card = self.find(target, "杀")
+                card = yield from self.choose_card(target, "杀")
                 self.spend(target, card)
                 yield from self.attack(target, extra, card)
             else:
@@ -516,9 +581,17 @@ class Roundloop:
                     self.draw(p, len(cards))
                 return
             if name in ("武圣", "龙胆", "奇袭", "国色") and len(words) >= 3:
-                card = self.find(p, words[1])
-                if not card or not {"武圣": card.red, "龙胆": card.name == "闪",
-                                    "奇袭": not card.red, "国色": card.suit == "方块"}[name]:
+                def eligible(card):
+                    return {"武圣": card.red, "龙胆": card.name == "闪",
+                            "奇袭": not card.red, "国色": card.suit == "方块"}[name]
+
+                if self.choice_enabled:
+                    card = yield from self.choose_card(p, words[1], eligible)
+                else:
+                    card = self.find(p, words[1])
+                    if card and not eligible(card):
+                        card = None
+                if not card:
                     return
                 name = {"武圣": "杀", "龙胆": "杀", "奇袭": "过河拆桥", "国色": "乐不思蜀"}[name]
                 words = [name, *words[2:]]
@@ -546,6 +619,7 @@ class Roundloop:
             self.say("距离不足。")
             return
         if name in SLOTS:
+            card = yield from self.choose_card(p, card.name)
             slot = SLOTS[name]
             if slot in p.equipment:
                 self.discard.append(self.unequip(p, slot))
@@ -577,6 +651,8 @@ class Roundloop:
                     self.attacks -= 1
                     return
             else:
+                if not spear_cost and words[0] == card.name:
+                    card = yield from self.choose_card(p, card.name)
                 for cost in spear_cost or [card]:
                     self.spend(p, cost)
             for victim in targets:
@@ -585,23 +661,30 @@ class Roundloop:
                     yield from self.attack(p, victim, card)
         elif name == "桃":
             if p.health < p.max_health:
+                card = yield from self.choose_card(p, name)
                 self.spend(p, card)
                 p.change_health(1)
                 self.say(f"{p.general} 使用桃，当前体力 {p.health}/{p.max_health}。")
         elif name in ("闪电", "乐不思蜀"):
             target = p if name == "闪电" else target
             if not any(self.delayed_names.get(c, c.name) == name for c in target.delayed):
+                if name == card.name:
+                    card = yield from self.choose_card(p, name)
                 self.remove_hand(p, card)
                 self.delayed_names[card] = name
                 target.delayed.append(card)
                 self.say(f"{p.general} 对 {target.general} 使用{name}。")
         elif name not in ("闪", "无懈可击", "酒"):
+            if name == card.name:
+                card = yield from self.choose_card(p, name)
             self.spend(p, card)
             self.say(f"{p.general} 使用{name}。")
             if (yield from self.invoke(p, "集智")):
                 self.draw(p, 1)
             if name in ("南蛮入侵", "万箭齐发", "桃园结义", "五谷丰登") or not (yield from self.canceled(name)):
                 yield from self.trick(p, name, target, extra)
+            if name == "决斗" and p.alive and self.game.room_step == 3:
+                self.say(f"决斗结算完毕，<@{p.user_id}>（{p.general}）可继续出牌或回复「结束」。")
 
     def select_cards(self, player, names):
         remaining = player.hand.copy()
@@ -617,7 +700,7 @@ class Roundloop:
     def turns(self):
         while self.game.room_step == 3:
             p = self.players[self.current]
-            self.say(f"{p.general}（{self.current}）的回合开始。")
+            self.say(f"<@{self.current}>（{p.general}）的回合开始。")
             self.attacks = 0
             self.given = 0
             self.used = set()

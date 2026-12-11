@@ -1,16 +1,21 @@
 import asyncio
+import random
+import re
 from collections import defaultdict
 
-from nonebot import get_plugin_config, on_command, on_fullmatch, on_message
+from nonebot import get_bots, get_driver, get_plugin_config, on_command, on_fullmatch, on_message
+from nonebot.log import logger
 from nonebot.plugin import PluginMetadata
 from nonebot.typing import T_State
-from nonebot.adapters.onebot.v11 import Message, Bot, GroupMessageEvent
+from nonebot.adapters.onebot.v11 import Message, MessageSegment, Bot, GroupMessageEvent, PrivateMessageEvent
 from nonebot_plugin_alconna.uniseg import message_recall
-from nonebot.rule import to_me
+from nonebot.rule import Rule, to_me
 from nonebot.params import CommandArg
 
 from .core import stream
-from .core.round import Roundloop
+from .core.round import COUNTER_SECONDS, Roundloop
+from .libraries import constantdata, saved_games
+from ..room import room_delete_handlers
 from .config import Config
 
 __plugin_meta__ = PluginMetadata(
@@ -22,34 +27,142 @@ __plugin_meta__ = PluginMetadata(
 
 config = get_plugin_config(Config)
 
-gather = on_command("ktt", priority=5, block=False, aliases={"开三国杀", "开始三国杀"}, rule=to_me())  #开始三国杀
-start = on_command("start_ktt", priority=5, block=False, aliases={"开始游戏", "开始ktt"}, rule=to_me())  #开始游戏
-join = on_command("join_ktt", priority=5, block=False, aliases={"加入三国杀", "加入ktt"}, rule=to_me())  #加入三国杀
-quit = on_command("quit_ktt", priority=5, block=False, aliases={"退出三国杀", "退出ktt"}, rule=to_me())  #退出三国杀
-choose_general = on_command("choose_general", priority=5, block=False, aliases={"选择武将"}, rule=to_me())  #选择武将
-seek_room = on_command("seek_ktt", priority=5, block=False, aliases={"查找三国杀房间", "查找ktt房间"}, rule=to_me())  #查找三国杀房间
-query = on_fullmatch("查询", priority=5, block=False, rule=to_me())
-round_messages = on_message(priority=20, block=False)
+PLAY_GROUP_ID = 1060336528
+
+
+async def in_play_group(event: GroupMessageEvent) -> bool:
+    return event.group_id == PLAY_GROUP_ID
+
+
+play_group = Rule(in_play_group)
+group_command = play_group & to_me()
+gather = on_command("ktt", priority=5, block=False, aliases={"开三国杀", "开始三国杀"}, rule=group_command)
+start = on_command("start_ktt", priority=5, block=False, aliases={"开始游戏", "开始ktt"}, rule=group_command)
+join = on_command("join_ktt", priority=5, block=False, aliases={"加入三国杀", "加入ktt"}, rule=group_command)
+quit = on_command("quit_ktt", priority=5, block=False, aliases={"退出三国杀", "退出ktt"}, rule=group_command)
+choose_general = on_command("choose_general", priority=5, block=False, aliases={"选择武将"}, rule=group_command)
+seek_room = on_command("seek_ktt", priority=5, block=False, aliases={"查找三国杀房间", "查找ktt房间"}, rule=group_command)
+query = on_fullmatch("查询", priority=5, block=False, rule=group_command)
+general_help = on_command("武将池", aliases={"武将帮助"}, priority=5, rule=group_command)
+card = on_fullmatch(("card", "手牌", "/card", "/手牌"), priority=5, block=True, rule=play_group)
+round_messages = on_message(priority=20, block=False, rule=play_group)
+private_responses = on_message(priority=20, block=False)
 games = {}
 rounds = {}
 locks = defaultdict(asyncio.Lock)
+counter_timers = {}
+records = saved_games.read_data(saved_games.FILENAME)
+
+
+def mentions(text):
+    message = Message()
+    for index, part in enumerate(re.split(r"<@(\d+)>", text)):
+        if part:
+            message.append(MessageSegment.at(part) if index % 2 else MessageSegment.text(part))
+    return message
+
+
+def checkpoint(gid, engine=None):
+    record = records[gid]
+    if engine is not None:
+        record["actions"] = engine.actions
+        record["position"] = [engine.game.room_step, engine.current, sorted(engine.allowed), engine.counter_name, bool(engine.card_window)]
+        record["messages"] = engine.messages.copy()
+    saved_games.save(gid, record)
+
+
+async def expire_counter(bot, gid, engine, window):
+    async with locks[gid]:
+        if rounds.get(gid) is not engine or (engine.card_window or engine.counter_window) is not window:
+            return
+        if engine.card_window is window:
+            engine.advance((next(iter(engine.allowed)), ["card_timeout"]))
+        else:
+            engine.expire_counter(window)
+        checkpoint(gid, engine)
+        await broadcast(bot, gid, engine)
+        if engine.game.room_step == 4:
+            close_game(gid)
 
 
 async def broadcast(bot, gid, engine):
-    while engine.messages:
-        uid, text = engine.messages[0]
-        if uid is None:
-            await bot.send_group_msg(group_id=int(gid), message=text)
-        else:
-            await bot.send_private_msg(user_id=int(uid), message=text)
-        engine.messages.pop(0)
+    try:
+        while engine.messages:
+            uid, text = engine.messages[0]
+            if uid is None:
+                await bot.send_group_msg(group_id=int(gid), message=mentions(text))
+            else:
+                await bot.send_private_msg(user_id=int(uid), message=text)
+            engine.messages.pop(0)
+    finally:
+        if records[gid]["messages"] != engine.messages:
+            checkpoint(gid, engine)
+        schedule_counter(bot, gid, engine)
+
+
+def schedule_counter(bot, gid, engine):
+    window = engine.card_window or engine.counter_window
+    pending = counter_timers.get(gid)
+    if pending and pending[0] is window:
+        return
+    if pending:
+        counter_timers.pop(gid)[1].cancel()
+    if window is not None:
+        def on_timeout():
+            asyncio.create_task(expire_counter(bot, gid, engine, window))
+
+        timer = asyncio.get_running_loop().call_later(COUNTER_SECONDS, on_timeout)
+        counter_timers[gid] = (window, timer)
 
 
 def close_game(gid):
     game = games[gid]
     game.room_api.close_room(game.room_token)
+    saved_games.save(gid, None)
+    timer = counter_timers.pop(gid, None)
+    if timer:
+        timer[1].cancel()
+    records.pop(gid, None)
     rounds.pop(gid, None)
     games.pop(gid, None)
+
+
+async def delete_saved_game(gid, token):
+    async with locks[gid]:
+        record = records.get(gid)
+        if not record or record["token"] != token:
+            return
+        if gid in games:
+            close_game(gid)
+        else:
+            saved_games.save(gid, None)
+            records.pop(gid, None)
+
+
+room_delete_handlers[:] = [handler for handler in room_delete_handlers if handler.__module__ != __name__]
+room_delete_handlers.append(delete_saved_game)
+
+
+@general_help.handle()
+async def handle_general_help(args: Message = CommandArg()):
+    name = args.extract_plain_text().strip()
+    if not name:
+        pool = "\n".join(f"{name} · {info['health']} 体力 · {'、'.join(info['skills'])}"
+                         for name, info in constantdata.generals.items())
+        await general_help.finish("武将池\n" + pool + "\n发送「武将帮助 武将名」查看技能效果。")
+    info = constantdata.generals.get(name)
+    if info is None:
+        await general_help.finish("未找到这个武将，可发送「武将池」查看名单。")
+    skills = "\n".join(f"{skill}：{constantdata.skill_effects[skill]}" for skill in info["skills"])
+    await general_help.finish(f"{name} · {info['health']} 体力\n{skills}")
+
+
+@card.handle()
+async def handle_card(bot: Bot, event: GroupMessageEvent):
+    engine = rounds.get(str(event.group_id))
+    uid = event.get_user_id()
+    if engine and uid in engine.players:
+        await bot.send_private_msg(user_id=int(uid), message=engine.hand_text(engine.players[uid]))
 
 
 @seek_room.handle()
@@ -109,7 +222,7 @@ async def handle_quit(bot: Bot, event: GroupMessageEvent, state: T_State, args: 
         await quit.finish("你未加入本群的这个三国杀房间。", at_sender=True)
     id = str(event.message_id)
     await message_recall(id)
-    await quit.send(group_id=int(gid), message=f"玩家{uid}退出了房间~")
+    await quit.send(mentions(f"<@{uid}> 退出了房间。"))
     if re == "DISBANDED":
         await quit.send(group_id=int(gid), message="房间已无玩家，已解散。")
         
@@ -119,16 +232,20 @@ async def handle_start(bot: Bot, event: GroupMessageEvent, args: Message = Comma
     async with locks[gid]:
         if gid in games:
             await start.finish("群内已有进行中的对局。")
+        if gid in records:
+            await start.finish("本群有未能加载的对局存档，请管理员检查机器人日志。")
         game = stream.Main_step(uid, gid)
         game.room_token = args.extract_plain_text().strip()
         if not game.confirm():
-            await start.finish("请房主提供本群等待中的房间 TOKEN，至少需要两名玩家。")
+            await start.finish("请房主提供本群的房间 TOKEN。房间至少需要两名玩家，且群内不能有其他已锁定的对局。")
         roles = game.divide()
+        records[gid] = saved_games.new_record(game, bot.self_id)
+        checkpoint(gid)
         games[gid] = game
         for player_id, identity in roles.items():
             await bot.send_private_msg(user_id=int(player_id), message=f"你的身份是{identity}。")
         lord = next(i for i, identity in roles.items() if identity == "主公")
-        await start.finish(f"主公是 {lord}。请各位 @机器人 选择武将 武将名。")
+        await start.finish(mentions(f"主公是 <@{lord}>。请各位 @机器人 选择武将 武将名。"))
 
 
 @choose_general.handle()
@@ -140,17 +257,30 @@ async def handle_choose_general(bot: Bot, event: GroupMessageEvent, args: Messag
             return
         if game.select(uid, args.extract_plain_text().strip()) != "SUCCESS":
             await choose_general.finish("请选择武将表中尚未被选用的武将。")
+        player = game.players[uid]
+        record = records[gid]
+        record["generals"][uid] = [player.general, player.health, player.skill.copy()]
         if game.start_game() != "SUCCESS":
+            checkpoint(gid)
             await choose_general.finish("已选将，等待其他玩家。")
-        rounds[gid] = Roundloop(game)
+        record["started"] = True
+        rounds[gid] = Roundloop(game, random.Random(record["seed"]))
+        checkpoint(gid, rounds[gid])
         await broadcast(bot, gid, rounds[gid])
 
 
 @query.handle()
 async def handle_query(event: GroupMessageEvent):
-    engine = rounds.get(str(event.group_id))
+    gid = str(event.group_id)
+    engine = rounds.get(gid)
     if engine:
-        await query.finish(engine.status())
+        await query.finish(mentions(engine.status()))
+    if gid in records and gid not in games:
+        await query.finish("本群有未能加载的对局存档，请管理员检查机器人日志。")
+    if gid not in games:
+        rooms = stream.Main_step(event.get_user_id(), gid).room_api.seek_group_rooms()
+        if any(not record["status"] for record in rooms.values()):
+            await query.finish("房间仍在，但本局状态已丢失。请房主用原 TOKEN 执行「开始游戏 TOKEN」重新开局。")
 
 
 @round_messages.handle()
@@ -170,9 +300,103 @@ async def handle_round(bot: Bot, event: GroupMessageEvent):
     async with locks[gid]:
         if rounds.get(gid) is not engine:
             return
+        if engine.card_window is not None:
+            return
         player = engine.players.get(uid)
         if player and player.IS_CARDING:
+            previous = len(engine.actions)
             engine.handle(uid, "".join(parts).strip())
+            if len(engine.actions) != previous:
+                checkpoint(gid, engine)
         await broadcast(bot, gid, engine)
         if engine.game.room_step == 4:
             close_game(gid)
+
+
+@private_responses.handle()
+async def handle_private_counter(bot: Bot, event: PrivateMessageEvent):
+    words = event.get_plaintext().split()
+    if not words or len(words) > 2:
+        return
+    choosing = words[0].isascii() and words[0].isdigit()
+    if not choosing and words[0] not in ("无懈可击", "过", "放弃"):
+        return
+    uid = event.get_user_id()
+    gid = str(PLAY_GROUP_ID)
+    if len(words) == 2 and words[1] != gid:
+        return
+    engine = rounds.get(gid)
+    if engine is None or uid not in engine.allowed:
+        return
+    window = engine.card_window if choosing else engine.counter_window
+    if window is None:
+        return
+    async with locks[gid]:
+        if rounds.get(gid) is not engine or (engine.card_window or engine.counter_window) is not window or uid not in engine.allowed:
+            return
+        if choosing:
+            engine.advance((uid, [words[0]]))
+        else:
+            engine.handle(uid, words[0])
+        checkpoint(gid, engine)
+        await broadcast(bot, gid, engine)
+        if engine.game.room_step == 4:
+            close_game(gid)
+
+
+@get_driver().on_bot_connect
+async def resume_saved_games(bot: Bot):
+    for gid in list(restored):
+        async with locks[gid]:
+            if gid not in restored or gid not in records or records[gid]["bot_id"] != bot.self_id:
+                continue
+            engine = rounds.get(gid)
+            try:
+                if engine is None:
+                    await bot.send_group_msg(group_id=int(gid), message="选将进度已恢复，未选将的玩家可继续发送选将命令。")
+                else:
+                    await broadcast(bot, gid, engine)
+                    if engine.game.room_step == 4:
+                        close_game(gid)
+                    elif engine.card_window is not None:
+                        uid = next(iter(engine.allowed))
+                        await bot.send_private_msg(user_id=int(uid), message=engine.card_prompt)
+                    elif engine.counter_window is not None:
+                        await bot.send_group_msg(
+                            group_id=int(gid),
+                            message=f"已恢复{engine.counter_name}的无懈可击窗口。尚未响应的持牌者可在 {COUNTER_SECONDS} 秒内回复「无懈可击」或「过」。",
+                        )
+                    else:
+                        responders = "、".join(f"<@{uid}>" for uid in engine.seats if uid in engine.allowed)
+                        prompt = engine.response_prompt or "可发送「@机器人 查询」查看状态。"
+                        await bot.send_group_msg(
+                            group_id=int(gid), message=mentions(f"对局已恢复。当前等待 {responders} 操作。{prompt}"),
+                        )
+            except Exception:
+                logger.exception("发送 LKT 对局恢复通知失败")
+            finally:
+                restored.discard(gid)
+
+
+restored = set()
+for gid, record in records.items():
+    if gid != str(PLAY_GROUP_ID):
+        continue
+    try:
+        game, engine = saved_games.restore(gid, record)
+    except (KeyError, TypeError, ValueError):
+        logger.exception(f"无法恢复群 {gid} 的 LKT 对局")
+        continue
+    games[gid] = game
+    if engine is not None:
+        rounds[gid] = engine
+    restored.add(gid)
+
+if restored and get_bots():
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        pass
+    else:
+        for connected_bot in get_bots().values():
+            loop.create_task(resume_saved_games(connected_bot))

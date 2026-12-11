@@ -37,7 +37,7 @@ class Room_api:
 
     def lock_room(self, room_token: str, max_players: int) -> list[str] | None:
         rooms = self.seek_group_rooms()
-        if any(not record["status"] for record in rooms.values()):
+        if any(token != room_token and not record["status"] for token, record in rooms.items()):
             return None
         record = rooms.get(room_token)
         if not record:
@@ -45,8 +45,9 @@ class Room_api:
         user_ids = record["user_ids"]
         if not 2 <= len(user_ids) <= max_players or user_ids[0] != self.room.user_id:
             return None
-        record["status"] = False
-        self.room.update_room_data()
+        if record["status"]:
+            record["status"] = False
+            self.room.update_room_data()
         return list(user_ids)
 
     def quit_room(self, room_token: str) -> str | None:
