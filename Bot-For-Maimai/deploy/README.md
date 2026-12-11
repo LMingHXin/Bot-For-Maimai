@@ -35,6 +35,6 @@ journalctl -u qqbot-updater -n 40 --no-pager
 | 更新日志 / 日志 / log / history | 查看合并转发的部署记录，可追加页码。 |
 | 回滚 提交号 / rollback 提交号 | 管理员选择已部署的提交，使用当时保存的本地镜像。支持至少七位的唯一前缀。 |
 
-部署目录的 Dockerfile、bot.py 和 requirements.txt 参与构建输入校验。只修改宿主机 requirements.txt 也可触发重新构建。若仓库后来提供 Bot-For-Maimai/requirements.txt，则在基础镜像上再安装该提交的依赖。Git 更新不会替你同步仓库以外的宿主机文件。
+部署目录的 Dockerfile、bot.py 和 requirements.txt 参与构建输入校验。只修改宿主机 requirements.txt 也可触发重新构建。仓库的 Bot-For-Maimai/requirements.txt 用于安装可从包索引下载的依赖。候选镜像的依赖层只复制这份清单，基础镜像和清单未变化时可复用该层。依赖层需要重新构建时，BuildKit 会复用 pip 下载缓存。Git 更新不会替你同步仓库以外的宿主机文件。
 
 宿主机先构建候选镜像并执行 pip check，再停止 nonebot、以 detached HEAD 切换到目标提交并重建容器。以后执行器继续从 origin/main 取版本。就绪条件是 OneBot 已连接且两个挂载的插件目录中的插件均已加载。90 秒内未就绪或切换过程出错时，使用之前的代码和镜像恢复。LLBot 服务与业务数据卷不参与回滚。保留本地 qqbot-backup 和 qqbot-candidate 镜像及 /var/lib/qqbot-updater 状态目录，以便回滚；同一提交构建多次时按最近的部署记录选取镜像。运行期间请勿同时在宿主机手动切换代码或清理镜像。

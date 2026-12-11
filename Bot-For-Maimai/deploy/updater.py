@@ -130,25 +130,25 @@ def execute(job):
             return {"message": f"已是最新版本 {before[:12]}。"}
         status("正在构建并检查候选镜像")
         image = "qqbot-candidate:" + job["id"]
-        run("docker", "build", "-t", image, str(BUILD), timeout=1800)
-        # If the application starts shipping a manifest, validate its dependencies
-        # on top of the host-provided base, before touching the running container.
         manifest = "Bot-For-Maimai/requirements.txt"
         if git("ls-tree", "--name-only", target, "--", manifest):
+            base_image = "qqbot-build-base:" + build_hash
+            run("docker", "build", "-t", base_image, str(BUILD), timeout=1800)
             with tempfile.TemporaryDirectory(dir=STATE) as directory:
-                checkout = Path(directory) / "candidate"
-                git("worktree", "add", "--detach", str(checkout), target)
-                try:
-                    dockerfile = Path(directory) / "Dockerfile"
-                    dockerfile.write_text(
-                        f"FROM {image}\nCOPY . /tmp/qqbot-app/\n"
-                        "RUN cd /tmp/qqbot-app && python -m pip install --no-cache-dir "
-                        "-r requirements.txt && rm -rf /tmp/qqbot-app\n"
-                    )
-                    run("docker", "build", "-f", str(dockerfile), "-t", image,
-                        str(checkout / "Bot-For-Maimai"), timeout=1800)
-                finally:
-                    git("worktree", "remove", str(checkout))
+                context = Path(directory)
+                requirements = git("show", f"{target}:{manifest}")
+                (context / "requirements.txt").write_text(requirements + "\n", encoding="utf-8")
+                (context / "Dockerfile").write_text(
+                    f"FROM {base_image}\n"
+                    "COPY requirements.txt /tmp/qqbot-requirements.txt\n"
+                    "RUN --mount=type=cache,id=qqbot-pip,target=/root/.cache/pip "
+                    "python -m pip install -r /tmp/qqbot-requirements.txt "
+                    "&& rm -f /tmp/qqbot-requirements.txt\n",
+                    encoding="utf-8",
+                )
+                run("docker", "build", "-t", image, str(context), timeout=1800)
+        else:
+            run("docker", "build", "-t", image, str(BUILD), timeout=1800)
         run("docker", "run", "--rm", "--entrypoint", "python", image, "-m", "pip", "check")
         if fingerprint() != build_hash:
             raise ValueError("构建期间部署文件发生变化，请重试")
