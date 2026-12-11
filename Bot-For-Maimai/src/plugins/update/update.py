@@ -1,13 +1,14 @@
 """Update the checkout watched by the deployment process."""
 
 import asyncio
+from uuid import uuid4
 from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import subprocess
 
-from nonebot import get_driver, logger
+from nonebot import get_driver, get_loaded_plugins, logger
 from nonebot.adapters.onebot.v11 import Bot, Event, GroupMessageEvent
 from nonebot.exception import ActionFailed
 
@@ -124,31 +125,6 @@ async def send_update_history(bot: Bot, event: Event, page: int) -> str | None:
     return None
 
 
-def _pull_checkout(session: dict) -> tuple[str, str]:
-    previous = _git("rev-parse", "HEAD")
-    _git("fetch")
-    target = _git("rev-parse", "@{upstream}")
-    if _git("merge-base", previous, target) == target:
-        return previous, previous
-
-    # Record the destination before Git touches files watched by watchfiles.
-    pending = data_path(_PENDING_FILE)
-    commits = _git("log", "--format=%h %s", f"{previous}..{target}").splitlines()
-    write_data(_PENDING_FILE, {
-        **session,
-        "previous": previous,
-        "target": target,
-        "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "commits": commits,
-    })
-    try:
-        _git("merge", "--ff-only", target)
-    except subprocess.CalledProcessError:
-        pending.unlink(missing_ok=True)
-        raise
-    return previous, target
-
-
 def _ready_notification(bot_id: str):
     pending = _update_read_path(_PENDING_FILE)
     if not pending.is_file():
@@ -187,42 +163,88 @@ async def notify_update_after_restart(bot: Bot):
             logger.warning(f"更新通知处理失败，将在下次连接时重试：{type(error).__name__}")
 
 
-async def update_checkout(bot: Bot, event: Event, config: Config) -> str:
-    user_id = event.get_user_id()
-    if int(user_id) not in config.master_qq:
-        return "非管理员权限，无法更新。"
-    if _update_lock.locked():
-        return "正在更新，请稍后再试。"
+_REQUEST = "updater-request.json"
+_RESULT = "updater-result.json"
+_tasks = {}
 
+
+def _mark_ready():
+    # This hook runs only after OneBot connects. Check directory plugins as well:
+    # NoneBot can keep running after an individual plugin fails to import.
+    from pkgutil import iter_modules
+
+    loaded = {p.module_name for p in get_loaded_plugins()}
+    missing = []
+    for directory in (Path("/app/plugins"), Path("/app/maimai_plugins")):
+        for module in iter_modules([str(directory)]):
+            if not module.name.startswith("_") and f"{directory.name}.{module.name}" not in loaded:
+                missing.append(module.name)
+    if missing:
+        logger.error(f"插件未就绪：{', '.join(missing)}")
+    else:
+        write_data("updater-ready.json", {"ready": True})
+
+
+async def _deliver_results(bot: Bot):
+    while True:
+        try:
+            path = data_path(_RESULT)
+            if path.is_file():
+                job = json.loads(path.read_text(encoding="utf-8"))
+                if job["bot_id"] == bot.self_id:
+                    texts = [job["message"]]
+                    if "target" in job:
+                        entry = _store_update(path, job)
+                        texts.extend(_format_entry(entry))
+                        logger.info(f"{job['message']} {job['target'][:12]}，操作者 QQ {job['user_id']}")
+                    try:
+                        await _send_forward(bot, job["group_id"], job["user_id"], texts)
+                    except ActionFailed:
+                        message = "\n".join(texts)
+                        if job["group_id"] is None:
+                            await bot.send_private_msg(user_id=job["user_id"], message=message)
+                        else:
+                            await bot.send_group_msg(group_id=job["group_id"], message=message)
+                    data_path(_REQUEST).unlink(missing_ok=True)
+                    path.unlink()
+        except Exception as error:
+            logger.warning(f"更新结果暂未送达：{type(error).__name__}")
+        await asyncio.sleep(3)
+
+
+@get_driver().on_bot_connect
+async def start_manager(bot: Bot):
+    _mark_ready()
+    task = _tasks.get(bot.self_id)
+    if task is None or task.done():
+        _tasks[bot.self_id] = asyncio.create_task(_deliver_results(bot))
+
+
+@get_driver().on_bot_disconnect
+async def stop_manager(bot: Bot):
+    task = _tasks.pop(bot.self_id, None)
+    if task:
+        task.cancel()
+
+
+async def manager_command(event: Event, config: Config, op: str, ref: str = "") -> str:
+    if op == "status":
+        path = data_path("updater-status.json")
+        if not path.exists():
+            return "机器人在线，尚未收到宿主机 updater 的状态。"
+        state = json.loads(path.read_text(encoding="utf-8"))
+        return f"机器人在线｜当前提交 {state['revision'][:12]}｜执行器最近状态：{state['phase']}"
+    if int(event.get_user_id()) not in config.master_qq:
+        return "非管理员权限，无法执行。"
+    if not data_path("updater-status.json").exists():
+        return "尚未连接宿主机 updater，请检查服务和 BOT_DATA_DIR 挂载。"
     async with _update_lock:
-        try:
-            await bot.send(event, "正在拉取更新，请稍候。")
-        except ActionFailed as error:
-            logger.warning(f"发送更新进度失败：{type(error).__name__}")
-
-        try:
-            session = {
-                "bot_id": str(event.self_id),
-                "user_id": int(user_id),
-                "group_id": event.group_id if isinstance(event, GroupMessageEvent) else None,
-            }
-            previous, current = await asyncio.to_thread(_pull_checkout, session)
-        except subprocess.CalledProcessError as error:
-            logger.error(f"代码更新失败，操作者 QQ {user_id}，Git 退出码 {error.returncode}")
-            return "更新失败，请查看后台日志。"
-        except subprocess.TimeoutExpired as error:
-            # Log the Git subcommand only. Arguments may contain deployment details.
-            command = error.cmd[1]
-            logger.error(f"代码更新超时，操作者 QQ {user_id}，git {command} 超过 {error.timeout:g} 秒")
-            if command == "fetch":
-                return "拉取更新超时，请检查 NoneBot 容器到 Git 远程仓库的连接。"
-            return f"更新超时（git {command}），请查看后台日志。"
-        except OSError as error:
-            logger.error(f"代码更新失败，操作者 QQ {user_id}，{type(error).__name__}")
-            return "更新失败，请查看后台日志。"
-
-        if previous == current:
-            logger.info(f"代码已是最新版本 {current[:12]}，操作者 QQ {user_id}")
-            return f"代码已是最新版本（{current[:12]}）。"
-
-        return "更新已拉取，机器人重新上线后会发送结果。"
+        if data_path(_REQUEST).exists() or data_path(_RESULT).exists():
+            return "已有任务或待发送的结果，可发送 status 查看状态。"
+        write_data(_REQUEST, {
+            "id": uuid4().hex, "op": op, "ref": ref,
+            "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "bot_id": str(event.self_id), "user_id": int(event.get_user_id()),
+            "group_id": event.group_id if isinstance(event, GroupMessageEvent) else None,
+        })
+    return "任务已提交给宿主机 updater，可发送 status 查看进度。"

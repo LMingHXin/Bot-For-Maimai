@@ -5,7 +5,7 @@ from nonebot.adapters.onebot.v11 import Bot, MessageEvent
 from nonebot.plugin import PluginMetadata
 
 from .config import Config
-from .update import send_update_history, update_checkout
+from .update import manager_command, send_update_history
 
 __plugin_meta__ = PluginMetadata(
     name="update",
@@ -16,28 +16,43 @@ __plugin_meta__ = PluginMetadata(
 
 config = get_plugin_config(Config)
 
-def is_update_message(event: MessageEvent) -> bool:
-    # Inspect the original message, including any non-text segments.
+_OPERATIONS = {
+    "更新": "update", "update": "update", "检查更新": "check", "check": "check",
+    "更新状态": "status", "status": "status",
+}
+
+
+def _operation(event: MessageEvent):
     message = event.original_message
-    return (
-        len(message) == 1
-        and message[0].is_text()
-        and message[0].data["text"] == "更新"
-    )
+    if len(message) != 1 or not message[0].is_text():
+        return None
+    text = message[0].data["text"]
+    if text in _OPERATIONS:
+        return _OPERATIONS[text], ""
+    match = re.fullmatch(r"(?:回滚|rollback) ([0-9a-fA-F]{7,40})", text)
+    if match:
+        return "rollback", match[1].lower()
+    return None
+
+
+def is_update_message(event: MessageEvent) -> bool:
+    return _operation(event) is not None
 
 
 update = on_message(rule=is_update_message, priority=0, block=True)
 
 
 @update.handle()
-async def handle_update(bot: Bot, event: MessageEvent):
-    await update.finish(await update_checkout(bot, event, config))
+async def handle_update(event: MessageEvent):
+    command = _operation(event)
+    if command:
+        await update.finish(await manager_command(event, config, *command))
 
 
 def _log_request(event: MessageEvent):
     message = event.original_message
     if len(message) == 1 and message[0].is_text():
-        return re.fullmatch(r"(?:log|更新日志|日志)(?: ([1-9][0-9]{0,5}))?", message[0].data["text"])
+        return re.fullmatch(r"(?:history|log|更新日志|日志)(?: ([1-9][0-9]{0,5}))?", message[0].data["text"])
     return None
 
 

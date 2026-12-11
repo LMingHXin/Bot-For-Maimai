@@ -1,0 +1,14 @@
+[Unit]
+Description=QQBot host update manager
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -u /usr/local/lib/qqbot-updater/updater.py
+Restart=on-failure
+RestartSec=10
+StateDirectory=qqbot-updater
+
+[Install]
+WantedBy=multi-user.target
