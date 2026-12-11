@@ -1,6 +1,6 @@
 import time
 
-from ...data_paths import read_data, write_data
+from .._data_paths import read_data, write_data
 
 class Time:
     def __init__(self, usr_id: int, group_id: int):

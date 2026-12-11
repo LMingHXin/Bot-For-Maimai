@@ -3,7 +3,7 @@ from pathlib import Path
 from typing import TypedDict
 from uuid import uuid4
 
-from ...data_paths import read_data, write_data
+from .._data_paths import read_data, write_data
 
 
 class RoomRecord(TypedDict):

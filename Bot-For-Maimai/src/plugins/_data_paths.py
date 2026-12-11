@@ -4,8 +4,9 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 
-_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _LEGACY_DIR = Path("/home/sa")
+
 
 def data_path(filename: str) -> Path:
     directory = Path(os.environ.get("BOT_DATA_DIR") or "data").expanduser()

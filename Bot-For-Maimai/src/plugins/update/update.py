@@ -11,7 +11,7 @@ from nonebot import get_driver, logger
 from nonebot.adapters.onebot.v11 import Bot, Event, GroupMessageEvent
 from nonebot.exception import ActionFailed
 
-from ...data_paths import data_path, write_data
+from .._data_paths import data_path, write_data
 from .config import Config
 
 _update_lock = asyncio.Lock()

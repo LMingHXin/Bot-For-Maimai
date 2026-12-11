@@ -1,4 +1,4 @@
-from ...data_paths import read_data, write_data
+from .._data_paths import read_data, write_data
 
 class data():
     def __init__(self):
